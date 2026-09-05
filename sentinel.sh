@@ -10,7 +10,7 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 #   1. systemd units (restart if dead, crash-loop detect)
 #   2. JSON state file validation (corrupt -> backup + reset)
 #   3. NEW: PORT EXPOSURE — service baru listen 0.0.0.0 tanpa auth
-#      (root cause insiden 8765/postdraft) -> alert + auto-block
+#      (root cause: past incident, unauthorized public service) -> alert + auto-block
 #   4. NEW: SSH KEY WATCH — authorized_keys berubah / key baru
 #      di $HOME/.ssh -> alert + backup + hapus
 #   5. NEW: PROCESS WATCH — reverse shell / miner / suspicious
@@ -405,7 +405,7 @@ done
 # ============================================================
 # MODULE C: PORT EXPOSURE WATCH (NEW — root cause fix)
 # Service baru listen di 0.0.0.0/:: tanpa whitelist = bahaya
-# (insiden: postdraft 8765 serve seluruh home dir tanpa auth)
+# (past incident: unauthorized HTTP server exposed entire home dir without auth)
 # ============================================================
 PORT_LOCKDOWN=false
 if [ "${PORT_WATCH:-on}" = "on" ]; then
@@ -1274,7 +1274,7 @@ hunter_token_scan() {
 # Deteksi 5: listener port di luar whitelist
 hunter_port_scan() {
     [ "$HUNTER_WATCH" != "on" ] && return 0
-    local whitelist="${PORT_WHITELIST:-22 80 443 20128 8084 8085 8086 8087}"
+    local whitelist="${PORT_WHITELIST:-22 80 443}"
     local listeners p
     listeners=$(awk 'NR>1 && $4=="0A" {print $2}' /proc/net/tcp 2>/dev/null | cut -d: -f2 | while read h; do echo $((16#$h)); done 2>/dev/null | sort -un)
     for p in $listeners; do
@@ -1349,7 +1349,7 @@ hunter_miner_file_scan() {
 # ke-flag — dia fetch via npm, bukan pipe-to-shell. Config: SUPPLYCHAIN_SCAN_ROOTS.
 hunter_package_scan() {
     [ "$HUNTER_WATCH" != "on" ] && return 0
-    local roots="${SUPPLYCHAIN_SCAN_ROOTS:-/opt $HOME/.9router $HOME/sequenceverse $HOME/grok-video /usr/local/lib}"
+    local roots="${SUPPLYCHAIN_SCAN_ROOTS:-/opt /usr/local/lib}"
     local marker='(curl|wget|base64 -d|python -c|perl -e)[^|]*\|\s*(bash|sh|zsh)'
     local pkg_dir pkg js post pre line f found
     found=0
@@ -1437,7 +1437,7 @@ sca_record_finding() {
 sca_scan() {
     [ "${SCA_WATCH:-on}" != "on" ] && return 0
     sca_seen_dir
-    local sca_roots="${SCA_SCAN_ROOTS:-$HOME/fluxscout $HOME/sequenceverse $HOME/sequenceai $HOME/fluxscoutevm-bot $HOME/postdraft $HOME/hermes-monitor}"
+    local sca_roots="${SCA_SCAN_ROOTS:-}"  # set to your project roots, e.g. "/srv/app1 /srv/app2"
     local found=0
     # --- 1. pip-audit: env Python global
     if command -v pip-audit >/dev/null 2>&1; then

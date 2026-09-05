@@ -4,13 +4,14 @@
 
 System-level security watchdog for Linux VPS/containers. Runs WITHOUT an LLM — pure Bash + system cron. Detects intrusions, blocks attacks, auto-heals services, and restores itself if tampered.
 
-> ⚠️ **Scope note:** despite the compact name, this is a full intrusion-detection & hardening system (~1450 lines, 22 security modules), not a minimal 4-script watchdog. See [Modules](#modules) below.
+> ⚠️ **Scope note:** despite the compact name, this is a full intrusion-detection & hardening system (~1850 lines, 23 security modules), not a minimal 4-script watchdog. See [Modules](#modules) below.
 
 ## Highlights
 
 - **Independent** — system crontab, not app cron. Survives agent/gateway death.
 - **Self-heal** — script corrupt/tampered → auto-restore from backup (SHA-256 verified).
 - **Intrusion detection** — port, SSH key, process (miner/reverse-shell), cron, file tripwire, auth brute-force, secret-permission, HTTP service, repo deface, cron-failure, anomaly (hunter) scans.
+- **SCA (Software Composition Analysis)** — CVE detection on installed dependencies via `pip-audit` (Python) + `osv-scanner` (Node/Go/Python lockfiles, transitive). Dedup per-CVE — alert only for new/changed CVEs.
 - **OSSEC/Fail2ban-style hardening** — file integrity monitoring (baseline hash+perm+owner on critical files), per-IP auth brute-force ban with auto-unban, rootkit-style rootcheck (setuid drift, hidden processes, promiscuous interfaces).
 - **Auto-remediation (healer)** — quarantines defaced files, restores corrupted state, kills malicious processes, blocks rogue ports, purges unknown SSH keys, reverts attacker crons, restarts down services.
 - **Secret vault** — AES-256 encrypted credential backups, auto every run.
@@ -43,6 +44,7 @@ L5  Life-loop heartbeat     →  agent↔agent recovery
 | **Cron failure watch** | reads app-cron execution DB → failed jobs in window → alert | — |
 | **Hunter (T)** | anomaly scan: deface content, corrupt state/JSON, suspicious processes, dead tokens, rogue ports | `HUNTER_WATCH`, `WEB_ROOT_SCAN`, `HUNTER_PROC_PATTERNS` |
 | **Healer (U)** | remediates hunter findings: quarantine deface, restore/backup corrupt, kill process, alert token/port | `HEALER_WATCH` |
+| **SCA watch** | CVE scan of dependencies: `pip-audit` for the Python env, `osv-scanner` for project lockfiles under `SCA_SCAN_ROOTS`. Dedup key = CVE-id + package (accumulating marker — one CVE may hit multiple packages). Severity-tagged Telegram alerts | `SCA_WATCH`, `SCA_SCAN_ROOTS` |
 | **FIM watch (V)** | file integrity monitoring: baseline sha256+perm+owner on critical files; change → tamper alert (OSSEC syscheck-style), optional auto-restore | `FIM_WATCH`, `FIM_FILES`, `FIM_UPDATE_BASELINE`, `FIM_AUTO_RESTORE` |
 | **Auth ban watch (W)** | per-IP failed-login count in window → ban over threshold, auto-unban after ban time, IP whitelist (Fail2ban-style) | `AUTH_BAN_WATCH`, `BAN_MAXRETRY`, `BAN_FINDTIME`, `BAN_TIME`, `BAN_IP_WHITELIST` |
 | **Rootcheck watch (X)** | setuid/setgid drift, persistent hidden processes, promiscuous interfaces (OSSEC rootcheck-style) | `ROOTCHECK_WATCH`, `ROOTCHECK_SETUID_WHITELIST`, `ROOTCHECK_PROMISC_WHITELIST` |
@@ -60,7 +62,7 @@ L5  Life-loop heartbeat     →  agent↔agent recovery
 
 | File | Function |
 |---|---|
-| `sentinel.sh` | Main sentinel — all pillars (L–X) + security modules (~1450 lines) |
+| `sentinel.sh` | Main sentinel — all pillars (L–X) + security modules incl. SCA (~1850 lines) |
 | `core-vault.sh` | Core vault: RSA-4096 asymmetric backup (owner-gated) |
 | `keep-alive.sh` | Watchdog of watchdogs — keeps crond + cron lines alive |
 | `restart-router.sh` | Revives router service if down |
@@ -105,6 +107,7 @@ Emergency restore:
 - Linux (tested on Debian/Ubuntu containers)
 - `cron`, `curl`, `sha256sum`, `md5sum` (standard)
 - `python3` (for JSON validation in hunter scans) — must be on PATH for cron jobs
+- Optional (SCA module): `pip install pip-audit` + [osv-scanner](https://github.com/google/osv-scanner) binary (verify sha256 before install) — sentinel degrades gracefully if absent
 - Telegram bot token + chat ID for alerts (optional but recommended)
 
 ## Configuration
@@ -121,6 +124,8 @@ Copy `config.env.example` → `/etc/sentinel-guard/config.env`. Every module can
 - `BAN_IP_WHITELIST` — IPs never auto-banned (Fail2ban `ignoreip`)
 - `FIM_AUTO_RESTORE` — `on` → restore tampered FIM file from backup (OSSEC-style)
 - `ROOTCHECK_PROMISC_WHITELIST` — interfaces exempt from promiscuous check
+- `SCA_WATCH` — `on` → CVE dependency scan each cycle (pip-audit + osv-scanner)
+- `SCA_SCAN_ROOTS` — space-separated project roots containing lockfiles (`pnpm-lock.yaml`, `package-lock.json`, `pyproject.toml`, …)
 
 > 💡 **Mode default = ALERT-ONLY (aman).** `SENTINEL_MODE` (default `alert`) mengontrol: di mode `alert`, Sentinel mendeteksi + alert TAPI tidak auto-eksekusi aksi destruktif. Di mode `auto`, `AUTO_*` di bawah aktif sesuai nilainya.
 >
@@ -163,6 +168,8 @@ bash tests/run_tests.sh
 Automated suite (no LLM, pure shell) covering: syntax (`bash -n` on every script), secret scrub (0 personal language / token / internal codename / port), anti-injection pattern (`$()` blocked in restart hooks), FIM baseline + tamper detection + restore, auth-ban per-IP counting + whitelist, rootcheck setuid drift, and `/tmp` race hardening. **Hermetic** — all tests use an isolated temp state dir, lock file and config dummy; verified with `env -i` + empty `HOME` (no dependency on host state or token files). Safe to run on a live host, in CI, or on a clean clone.
 
 ## Status
+
+**v3.11 (2026-09-05)** — SCA module: `sca_scan()` runs `pip-audit` (Python env) + `osv-scanner` (project lockfiles) each cycle; findings deduped per CVE+package with accumulating markers (one CVE hitting multiple packages — e.g. `lodash` and `lodash-es` — alerts once per new package, not once total). Dedup key = CVE-id + pkg_name. Self-integrity race fix: backup + baseline hash refreshed in the same step as any patch. Baseline scan on the author's box: 159 findings → remediated to 10 (dev-only transitives).
 
 **v3.8 (2026-08-20)** — Fresh-install MODE (alert-only default). `SENTINEL_MODE` (`alert`|`auto`); flip 6 `AUTO_*` destructif default `on→off` (anti-lockout/boomerang); first-run wizard notice 1x; config.env.example jadi packaged default aman. **Runtime Boss (v3.7+) tetap `SENTINEL_MODE=auto`** + `AUTO_*=on` untuk proteksi penuh produksi.
 
