@@ -10,7 +10,7 @@ export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 #   1. systemd units (restart if dead, crash-loop detect)
 #   2. JSON state file validation (corrupt -> backup + reset)
 #   3. NEW: PORT EXPOSURE — service baru listen 0.0.0.0 tanpa auth
-#      (root cause: exposed service tanpa auth) -> alert + auto-block
+#      (root cause insiden 8765/postdraft) -> alert + auto-block
 #   4. NEW: SSH KEY WATCH — authorized_keys berubah / key baru
 #      di $HOME/.ssh -> alert + backup + hapus
 #   5. NEW: PROCESS WATCH — reverse shell / miner / suspicious
@@ -66,23 +66,30 @@ if [ -L "$STATE_DIR" ] || [ ! -d "$STATE_DIR" ]; then rm -f "$STATE_DIR" 2>/dev/
 mkdir -p "$STATE_DIR" 2>/dev/null
 chmod 700 "$STATE_DIR" 2>/dev/null
 LOG_FILE="${SENTINEL_LOG_FILE:-/var/log/sentinel-guard.log}"
+
 # --- MODE: alert-only (aman) vs auto-response (agresif) ---
-# [FRESH-INSTALL] Default = alert. User pilih mode via SENTINEL_MODE di config.env.
+# [FRESH-INSTALL] Default = alert. User WAJIB pilih mode secara eksplisit pas
+# first-run (via SENTINEL_MODE di config.env). Selama blum di-set eksplisit
+# DAN semua AUTO_* destruction berjalan di default, kirim 1x notice biar user
+# sadar mode default + cara opt-in.
 SENTINEL_MODE="${SENTINEL_MODE:-alert}"
 MODE_ACK="$STATE_DIR/.mode_ack"
 if [ "$SENTINEL_MODE" = "auto" ]; then
-    :
+    : # auto-response mode (semua AUTO_* seharusnya on)
 elif [ "$SENTINEL_MODE" = "alert" ] && [ ! -f "$MODE_ACK" ]; then
+    # first-run / belum pilih mode: notice 1x
     if [ -n "${TELEGRAM_BOT_TOKEN:-}" ] && [ -n "${TELEGRAM_CHAT_ID:-}" ]; then
         curl -s -m 8 -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
             -d "chat_id=${TELEGRAM_CHAT_ID}" \
-            -d "text=Sentinel MODE=ALERT-ONLY (default). Set SENTINEL_MODE=auto utk auto-response." \
+            -d "text=⚙️ Sentinel default MODE=ALERT-ONLY.
+Sentinel mendeteksi + alert, TIDAK auto-kill/auto-ban/revert.
+Set SENTINEL_MODE=auto di config.env utk auto-response (intensional, berisiko).
+AUTO_* destruction tetap off sampai user nyalakan eksplisit." \
             >/dev/null 2>&1
     fi
     echo "sentinel: MODE=alert-only (first-run). Set SENTINEL_MODE=auto utk auto-response." >> "$LOG_FILE" 2>/dev/null
     touch "$MODE_ACK" 2>/dev/null
 fi
-
 
 # --- v3.0 PHOENIX dirs ---
 SENTINEL_DIR="/etc/sentinel-guard"
@@ -197,8 +204,17 @@ check_config_file() {
     current=$(sha256sum "$file" | awk '{print $1}')
     expected=$(awk '{print $1}' "$hash_file" 2>/dev/null)
     if [ -n "$expected" ] && [ "$current" != "$expected" ]; then
-        cp -f "$file" "$BACKUP_DIR/$(basename "$file").changed.$(date +%s)" 2>/dev/null
-        send_alert "🛡️ WARNING: $label DIUBAH (hash mismatch). Versi baru di-backup sebagai .changed. Not auto-restored — jika perubahan disengaja, update baseline: sha256sum $file"
+        # dedup: max 1 snapshot+alert per jam per file — cegah spam tiap tick
+        # saat owner sengaja ganti .env/config.yaml (sebelumnya: 1294 alert/1 run-set)
+        local dedup_marker="$STATE_DIR/config_watch_$(basename "$file").last"
+        local now_ts prev_ts
+        now_ts=$(date +%s)
+        prev_ts=$(cat "$dedup_marker" 2>/dev/null || echo 0)
+        if [ $(( now_ts - prev_ts )) -ge 3600 ]; then
+            cp -f "$file" "$BACKUP_DIR/$(basename "$file").changed.$(date +%s)" 2>/dev/null
+            send_alert "🛡️ WARNING: $label DIUBAH (hash mismatch). Versi baru di-backup sebagai .changed. Not auto-restored — jika perubahan disengaja, update baseline: sha256sum $file"
+            echo "$now_ts" > "$dedup_marker" 2>/dev/null
+        fi
         echo "$(date -u '+%Y-%m-%d %H:%M:%S UTC') $label changed (hash mismatch)" >> "$LOG_FILE" 2>/dev/null
     fi
 }
@@ -389,7 +405,7 @@ done
 # ============================================================
 # MODULE C: PORT EXPOSURE WATCH (NEW — root cause fix)
 # Service baru listen di 0.0.0.0/:: tanpa whitelist = bahaya
-# (insiden: exposed service serve seluruh home dir tanpa auth)
+# (insiden: postdraft 8765 serve seluruh home dir tanpa auth)
 # ============================================================
 PORT_LOCKDOWN=false
 if [ "${PORT_WATCH:-on}" = "on" ]; then
@@ -658,7 +674,7 @@ if [ "${IMMUTABLE_WATCH:-on}" = "on" ]; then
     chattr +i "$_PROBE" 2>/dev/null
     if lsattr "$_PROBE" 2>/dev/null | grep -q '^[-A-Za-z]*i'; then
         # Environment SUPPORT chattr — apply ke semua file kritis
-        IMMUTABLE_FILES="${IMMUTABLE_FILES:-${HERMES_HOME:-$HOME/.hermes}/.env ${HERMES_HOME:-$HOME/.hermes}/auth.json ${HERMES_HOME:-$HOME/.hermes}/config.yaml ${HERMES_HOME:-$HOME/.hermes}/SOUL.md ${HERMES_HOME:-$HOME/.hermes}/scripts/sentinel.sh /etc/sentinel-guard/config.env}"
+        IMMUTABLE_FILES="${IMMUTABLE_FILES:-${HERMES_HOME:-$HOME/.hermes}/.env ${HERMES_HOME:-$HOME/.hermes}/config.yaml ${HERMES_HOME:-$HOME/.hermes}/SOUL.md ${HERMES_HOME:-$HOME/.hermes}/scripts/sentinel.sh /etc/sentinel-guard/config.env}"
         for f in $IMMUTABLE_FILES; do
             [ -f "$f" ] || continue
             # Apply immutable flag (idempotent)
@@ -729,7 +745,12 @@ fi
 # jadi kebuka (permission downgrade = tanda manipulasi).
 # ============================================================
 if [ "${SECRET_WATCH:-on}" = "on" ]; then
-    SECRET_FILES="${SECRET_FILES:-${HERMES_HOME:-$HOME/.hermes}/.env ${HERMES_HOME:-$HOME/.hermes}/auth.json ${HERMES_HOME:-$HOME/.hermes}/config.yaml}"
+    # NOTE: ${HERMES_HOME:-$HOME/.hermes}/auth.json sengaja TIDAK di-hash. File itu credential
+    # pool Hermes — gateway nulis ulang tiap model/provider switch (regression
+    # #52727: switch_model() persist pool ke auth.json). Hash-watch di file yg
+    # emang berubah sendiri = false alert permanen. Permission 600 tetap
+    # di-enforce via ENFORCE_600 di bawah.
+    SECRET_FILES="${SECRET_FILES:-${HERMES_HOME:-$HOME/.hermes}/.env ${HERMES_HOME:-$HOME/.hermes}/config.yaml}"
     for f in $SECRET_FILES; do
         [ -f "$f" ] || continue
         # Hash + permission check
@@ -767,7 +788,14 @@ if [ "${HTTP_WATCH:-on}" = "on" ]; then
         svc_expect="${rest#*|}"
         svc_expect="${svc_expect:-200}"
         HTTP_CODE=$(curl -s -L -o /dev/null -w "%{http_code}" --max-time 5 "$svc_url" 2>/dev/null || echo "000")
+        DOWN_MARKER="$STATE_DIR/http_down_${svc_name}.marker"
+        if [ "$HTTP_CODE" = "$svc_expect" ] && [ -f "$DOWN_MARKER" ]; then
+            # v2.2: recovery notif — service yang tadinya down sekarang balik
+            PROBLEMS="${PROBLEMS}✅ ${svc_name} RECOVERED (HTTP ${HTTP_CODE}) — healer berhasil\n"
+            rm -f "$DOWN_MARKER"
+        fi
         if [ "$HTTP_CODE" != "$svc_expect" ]; then
+            touch "$DOWN_MARKER"
             COUNT_FILE="$STATE_DIR/http_restart_${svc_name}.txt"
             LAST_FILE="$STATE_DIR/http_restart_last_${svc_name}.txt"
             COUNT=$(cat "$COUNT_FILE" 2>/dev/null || echo 0)
@@ -779,7 +807,14 @@ if [ "${HTTP_WATCH:-on}" = "on" ]; then
             echo "$COUNT" > "$COUNT_FILE"
             echo "$NOW" > "$LAST_FILE"
             if [ "$COUNT" -ge "${CRASH_THRESHOLD:-3}" ]; then
-                PROBLEMS="${PROBLEMS}🔴 ${svc_name} HTTP ${HTTP_CODE} (expect ${svc_expect}) — crash-loop ${COUNT}x — manual check\n"
+                # v2.3: dedup crash-loop per-service — alert TIDAK dikirim tiap tick.
+                # COUNT di pesan selalu naik → hash beda → dedup 1 jam gagal → spam.
+                CRASH_DEDUP_FILE="$STATE_DIR/http_crash_alert_${svc_name}.ts"
+                CRASH_LAST_TS=$(cat "$CRASH_DEDUP_FILE" 2>/dev/null || echo 0)
+                if [ $((NOW - CRASH_LAST_TS)) -gt "${CRASH_DEDUP_SEC:-3600}" ]; then
+                    PROBLEMS="${PROBLEMS}🔴 ${svc_name} HTTP ${HTTP_CODE} (expect ${svc_expect}) — crash-loop ${COUNT}x — manual check\n"
+                    echo "$NOW" > "$CRASH_DEDUP_FILE" 2>/dev/null
+                fi
                 continue
             fi
             # restart via restart hook jika tersedia
@@ -982,13 +1017,25 @@ github_repo_monitor() {
             msg=$(echo "$info" | grep -m1 '"message"' | sed 's/.*"message": *"\([^"]*\)".*/\1/' | head -c 100)
         else
             sha=$(echo "$info" | grep -m1 'Grit::Commit/' | sed 's/.*Grit::Commit\/\([a-f0-9]\{40\}\).*/\1/' 2>/dev/null)
-            author=$(echo "$info" | grep -o '<name>[^<]*</name>' | sed 's/<[^>]*>//g' | tr -d ' \n' | grep -v '^$' | head -1 2>/dev/null)
-            msg=$(echo "$info" | grep -m1 '<title>' | sed 's/<[^>]*>//g' | head -c 100)
+            # Entry author: ambil <name> PERTAMA DI DALAM <entry> (bukan gabungan
+            # semua <name> di feed — bug lama: concat nama owner 3x).
+            author=$(echo "$info" | sed -n 's/.*<entry>.*<name>\([^<]*\)<\/name>.*/\1/p' | head -1)
+            [ -z "$author" ] && author=$(echo "$info" | grep -o '<name>[^<]*</name>' | head -1 | sed 's/<[^>]*>//g')
+            # msg: <title> ENTRY (feed punya <title> pertama "Recent Commits to...")
+            msg=$(echo "$info" | grep '<title>' | sed -n '2p' | sed 's/<[^>]*>//g' | head -c 100)
         fi
         local prev=""
         mkdir -p "$state/$(dirname "$repo")" 2>/dev/null
         [ -f "$state/$repo.sha" ] && prev=$(cat "$state/$repo.sha" 2>/dev/null)
         if [ -n "$sha" ] && [ "$sha" != "$prev" ]; then
+            # Baseline kosong (mis /tmp ke-wipe abis container restart) =
+            # first observation → seed state SAJA, JANGAN alert. Tanpa ini,
+            # commit lama disalahkan sebagai "commit BARU" tiap abis restart.
+            if [ -z "$prev" ]; then
+                echo "$sha" > "$state/$repo.sha"
+                log "github-monitor: $repo baseline seeded ($sha)"
+                continue
+            fi
             # Commit BARU — cek author
             if [ -n "$author" ] && [ -n "${GITHUB_OWNER:-}" ] && [ "$author" != "$GITHUB_OWNER" ]; then
                 PROBLEMS="${PROBLEMS}🚨 GITHUB: $repo commit BARU oleh ${author:-unknown}! msg: ${msg:-?}\n"
@@ -1042,6 +1089,65 @@ except Exception as e:
     done <<< "$failures"
     hunter_log "cron failure watch selesai"
 }
+
+# ============================================================
+# FEED HEALTH WATCH — deteksi GMGN EVM feed kotor (2026-08-25)
+# ============================================================
+# co-buy-alert bot nulis rekap fake-cluster drop ke feed-health file
+# (cluster yang ke-buang karena co-buyer-nya GAK terbukti hold token di
+# chain — indikasi GMGN wallet_activity feed EVM ngasih data fabricated).
+# Kalau jumlah drop dalam window 1 jam nembus threshold, berarti feed lagi
+# kotor — alert Bos BIAR TAU DULUAN, bukan nge-test di api bosok.
+# Config: FEED_HEALTH_WATCH(on), FEED_HEALTH_FILE, FEED_HEALTH_THRESHOLD.
+feed_health_watch() {
+    [ "${FEED_HEALTH_WATCH:-on}" != "on" ] && return 0
+    local fh="${FEED_HEALTH_FILE:-${HERMES_HOME:-$HOME/.hermes}/scripts/.cobuy-feed-health.json}"
+    [ -f "$fh" ] || return 0
+    local thr="${FEED_HEALTH_THRESHOLD:-2}"   # >=3 drop/jam = feed kotor
+    local now_ts now_file syms cnt this_sym this_chain drops_json
+    now_ts=$(date +%s)
+    now_file=$(stat -c %Y "$fh" 2>/dev/null || echo 0)
+    # Kalau file nggak di-update > ~2x window (file stale), skip — berarti
+    # co-buy-alert gak jalan lagi (itu wewenang cron-failure, bukan sini).
+    [ "$now_file" -lt $((now_ts - 7200)) ] && return 0
+    drops_json=$(python3 -c "
+import json,sys
+try:
+    st=json.load(open('$fh'))
+    for d in st.get('drops',[]):
+        print(f\"{d.get('sym','?')}|{d.get('chain','?')}\")
+except Exception:
+    pass
+" 2>/dev/null)
+    [ -z "$drops_json" ] && return 0
+    cnt=0
+    syms=""
+    while IFS='|' read -r this_sym this_chain; do
+        [ -z "$this_sym" ] && continue
+        # dedup per sym/chain — 1 alert per token, bukan per drop
+        tag="${this_sym}/${this_chain}"
+        case ",$syms," in
+            *",$tag,"*) : ;;
+            *) cnt=$((cnt+1)); syms="$syms,$tag" ;;
+        esac
+    done <<< "$drops_json"
+    # dedup: alert HANYA saat komposisi berubah (token baru/hilang), bukan tiap
+    # tick — sebelumnya spam tiap 1-2 menit selama feed kotor bertahan sejam.
+    local sig sigfile
+    sig="${cnt}|${syms}"
+    sigfile="$STATE_DIR/feed_kotor.sig"
+    if [ "$cnt" -ge "$thr" ]; then
+        if [ "$(cat "$sigfile" 2>/dev/null)" != "$sig" ]; then
+            PROBLEMS="${PROBLEMS}🟡 GMGN EVM FEED KOTOR: ${cnt} token fake co-buy terdeteksi dalam 1 jam (${syms#,}) — feed wallet_activity ngasih data fabricated, alert co-buy EVM lagi di-filter otomatis\\n"
+            printf '%s' "$sig" > "$sigfile"
+        fi
+    else
+        rm -f "$sigfile"
+    fi
+    hunter_log "feed health watch selesai (${cnt} fake-cluster / jam)"
+}
+
+
 
 # ============================================================
 # PILAR T — HUNTER: anomaly detection (deface, corrupt, process)
@@ -1121,7 +1227,7 @@ hunter_corruption_scan() {
 # Deteksi 3: proses anomali (miner / reverse shell)
 hunter_process_scan() {
     [ "$HUNTER_WATCH" != "on" ] && return 0
-    local patterns="${HUNTER_PROC_PATTERNS:-kdevtmpfsi xmrig kinsing minesweeper c3pool nanominer}"
+    local patterns="${HUNTER_PROC_PATTERNS:-kdevtmpfsi xmrig kinsing minesweeper c3pool nanominer t-rex lolMiner nbminer ccminer phoenixminer bzminer kryptex cpuminer xmrigDaemon argon2d skypool zephyr}"
     local pid cmd pat
     for pid in /proc/[0-9]*; do
         cmd=$(cat "$pid/cmdline" 2>/dev/null | tr '\0' ' ' | head -c 150)
@@ -1144,11 +1250,11 @@ hunter_token_scan() {
             HUNTER_FINDINGS="${HUNTER_FINDINGS}token|high|telegram bot token invalid\n"
         fi
     fi
-    if [ -f "$HOME/.git-credentials" ]; then
+    if [ -f ${HOME}/.git-credentials ]; then
         # Token GitHub untuk private repo — ekstrak sama kayak github_repo_monitor
         local ghtoken="${GITHUB_TOKEN:-}"
-        if [ -z "$ghtoken" ] && [ -f "$HOME/.git-credentials" ]; then
-            ghtoken=$(grep 'github.com' "$HOME/.git-credentials" 2>/dev/null | sed 's|https://||;s|@github.com||' | cut -d: -f2)
+        if [ -z "$ghtoken" ] && [ -f ${HOME}/.git-credentials ]; then
+            ghtoken=$(grep 'github.com' ${HOME}/.git-credentials 2>/dev/null | sed 's|https://||;s|@github.com||' | cut -d: -f2)
         fi
         if [ -n "$ghtoken" ]; then
             gh_code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 8 -H "Authorization: token $ghtoken" https://api.github.com/rate_limit 2>/dev/null)
@@ -1168,7 +1274,7 @@ hunter_token_scan() {
 # Deteksi 5: listener port di luar whitelist
 hunter_port_scan() {
     [ "$HUNTER_WATCH" != "on" ] && return 0
-    local whitelist="${PORT_WHITELIST:-22 80 443 8080 8443}"
+    local whitelist="${PORT_WHITELIST:-22 80 443 20128 8084 8085 8086 8087}"
     local listeners p
     listeners=$(awk 'NR>1 && $4=="0A" {print $2}' /proc/net/tcp 2>/dev/null | cut -d: -f2 | while read h; do echo $((16#$h)); done 2>/dev/null | sort -un)
     for p in $listeners; do
@@ -1180,6 +1286,229 @@ hunter_port_scan() {
     hunter_log "port scan selesai"
 }
 
+# Deteksi 6: persist file mining (disk-level). Kriptominer modern sering di-plant
+# sbg file belum jalan + persist via bashrc/profile/ld.so.preload/systemd. Scan
+# file PERSIST (bukan seluruh fs) utk marker mining — target, minimal FP.
+hunter_persist_scan() {
+    [ "$HUNTER_WATCH" != "on" ] && return 0
+    local marker="${HUNTER_PERSIST_MARKERS:-xmrig kinsing kdevtmpfsi stratum+tcp stratum+ssl c3pool minesweeper nanominer lolMiner t-rex nbminer}"
+    local pre="/etc/ld.so.preload"
+    local rc f m found
+    found=0
+    for rc in $HOME/.bashrc $HOME/.profile; do
+        [ -f "$rc" ] || continue
+        for m in $marker; do
+            if grep -qE -- "$m" "$rc" 2>/dev/null; then
+                HUNTER_FINDINGS="${HUNTER_FINDINGS}minerfile|high|$rc\\n"
+                found=1; break
+            fi
+        done
+    done
+    if [ -f "$pre" ] && [ -s "$pre" ]; then
+        HUNTER_FINDINGS="${HUNTER_FINDINGS}minerfile|high|/etc/ld.so.preload\\n"
+        found=1
+    fi
+    for f in /etc/systemd/system/*.service /lib/systemd/system/*.service /etc/systemd/multi-user.target.wants/*.service; do
+        [ -f "$f" ] || continue
+        for m in $marker; do
+            if grep -qiE -- "$m" "$f" 2>/dev/null; then
+                HUNTER_FINDINGS="${HUNTER_FINDINGS}minerfile|high|$f\\n"
+                found=1; break
+            fi
+        done
+    done
+    hunter_log "persist scan selesai (${found} temuan)"
+}
+
+# Deteksi 7: binary miner file di lokasi persist (entah jalan apa enggak)
+hunter_miner_file_scan() {
+    [ "$HUNTER_WATCH" != "on" ] && return 0
+    local roots="${HUNTER_MINER_SCAN_ROOTS:-/tmp /dev/shm /var/tmp}"
+    local names="${HUNTER_MINER_NAMES:-xmrig* kinsing* kdevtmpfsi* *miner* lolMiner* t-rex* nbminer* phoenixminer* ccminer* bzminer*}"
+    local root name f found
+    found=0
+    for root in $roots; do
+        [ -d "$root" ] || continue
+        for name in $names; do
+            while IFS= read -r f; do
+                [ -z "$f" ] && continue
+                if [ -x "$f" ] && [ -f "$f" ]; then
+                    HUNTER_FINDINGS="${HUNTER_FINDINGS}minerfile|high|$f\\n"
+                    found=1
+                fi
+            done < <(find "$root" -maxdepth 2 -xdev -name "$name" 2>/dev/null)
+        done
+    done
+    hunter_log "miner file scan selesai (${found} temuan)"
+}
+
+# Deteksi 8: SUPPLY-CHAIN — postinstall/preinstall hook jahat + pipe-to-shell.
+# Vektor #1 supply-chain: dependency package dengan postinstall yang download+exec.
+# Sinyal kuat (rendah FP): (a) curl|wget PIPE ke bash/sh, (b) postinstall yang
+# `curl`+chmod+x+/tmp/+exec. Camofox postinstall (`npx camoufox-js fetch`) TIDAK
+# ke-flag — dia fetch via npm, bukan pipe-to-shell. Config: SUPPLYCHAIN_SCAN_ROOTS.
+hunter_package_scan() {
+    [ "$HUNTER_WATCH" != "on" ] && return 0
+    local roots="${SUPPLYCHAIN_SCAN_ROOTS:-/opt $HOME/.9router $HOME/sequenceverse $HOME/grok-video /usr/local/lib}"
+    local marker='(curl|wget|base64 -d|python -c|perl -e)[^|]*\|\s*(bash|sh|zsh)'
+    local pkg_dir pkg js post pre line f found
+    found=0
+    for pkg_dir in $roots; do
+        [ -d "$pkg_dir" ] || continue
+        # semua package.json di bawah root (maxdepth 5 — node_modules bisa dalam)
+        while IFS= read -r pkg; do
+            [ -z "$pkg" ] && continue
+            # skip dependency transitif (node_modules) — ribuan file bikin scan lambat,
+            # overlap tick. Vektor supply-chain = postinstall package vendor (root proyek).
+            case "$pkg" in *"/node_modules/"*) continue ;; esac
+            js=$(python3 -c "import json,sys;
+try:
+    d=json.load(open('$pkg'))
+    s=d.get('scripts',{})
+    print(s.get('postinstall',''));print(s.get('preinstall',''))
+except Exception: print('');print('')" 2>/dev/null)
+            [ -z "$js" ] && continue
+            post=$(echo "$js" | head -1); pre=$(echo "$js" | sed -n 2p)
+            for line in "$post" "$pre"; do
+                [ -z "$line" ] && continue
+                # pipe-to-shell: curl|bash, wget|sh
+                if echo "$line" | grep -qP "$marker"; then
+                    HUNTER_FINDINGS="${HUNTER_FINDINGS}supplychain|high|$pkg\\n"
+                    found=1
+                # download ke /tmp + chmod +x + exec (script menyamar jadi install)
+                elif echo "$line" | grep -qP 'curl.*/tmp/|wget.*/tmp/'                      && echo "$line" | grep -qP 'chmod|exec|bash|sh'; then
+                    HUNTER_FINDINGS="${HUNTER_FINDINGS}supplychain|high|$pkg\\n"
+                    found=1
+                fi
+            done
+        done < <(find "$pkg_dir" -maxdepth 8 -name package.json -type f 2>/dev/null)
+    done
+    # pipe-to-shell di script .sh/.py di WEB_ROOT_SCAN (mirror deface scan)
+    local webroots="${WEB_ROOT_SCAN:-/var/www/html /srv/www}"
+    for webroot in $webroots; do
+        [ -d "$webroot" ] || continue
+        while IFS= read -r f; do
+            # skip tool deteksi sendiri (sentinel/keep-alive/restart legit berisi marker)
+            case "$(basename "$f")" in
+                sentinel*|keep-alive*|restart-*|*wrapper*) continue ;;
+            esac
+            if grep -qP "$marker" "$f" 2>/dev/null; then
+                HUNTER_FINDINGS="${HUNTER_FINDINGS}supplychain|high|$f\\n"
+                found=1
+            fi
+        done < <(find "$webroot" -type f \( -name '*.sh' -o -name '*.bash' \) 2>/dev/null);
+    done
+    hunter_log "supply-chain scan selesai (${found} temuan)"
+}
+
+# ============================================================
+# PILAR v3.11 - SCA SCAN (Software Composition Analysis)
+# Deteksi CVE di dependency terinstall: pip-audit (Python env global),
+# osv-scanner (lockfile per-project root: Node/Python/Go transitive).
+# Deterministik, no-LLM. Findings 3-field murni: sca|high|<cve>::<pkg>::<path>
+# Dedup per-CVE di $STATE_DIR/sca_seen/ - alert HANYA CVE baru / status berubah.
+# Config: SCA_WATCH=on, SCA_SCAN_ROOTS.
+# NOTE: sca bukan tipe healer - healer_apply tidak punya case 'sca'
+# (CVE gak bisa di-auto-quarantine; remediasi = upgrade package, manual/terjadwal).
+# ============================================================
+sca_log() { log "sca: $*"; }
+
+sca_seen_dir() { mkdir -p "$STATE_DIR/sca_seen" 2>/dev/null; }
+
+sca_record_finding() {
+    # $1=cve_id $2=pkg $3=fix_version ("" jika none) $4=path
+    local cve_id="$1" pkg="$2" fix_version="$3" path="$4"
+    local marker="$STATE_DIR/sca_seen/${cve_id}"
+    local pkg_name="${pkg%%@*}"
+    pkg_name="${pkg_name%%==*}"
+    local prev
+    prev=$(cat "$marker" 2>/dev/null || echo "")
+    # Dedup per CVE-id + nama package saja (bukan versi fix) - lockfile bisa
+    # berisi beberapa entri versi utk CVE yang sama; cukup 1 alert per CVE/pkg.
+    # marker = akumulasi daftar pkg per CVE (lodash & lodash-es utk CVE sama
+    # harus cuma 1 alert, bukan rebutan overwrite)
+    if echo "$prev" | grep -qx "$pkg_name"; then return 1; fi
+    echo "$pkg_name" >> "$marker" 2>/dev/null
+    PROBLEMS="${PROBLEMS}\U0001F50D SCA: ${cve_id} - pkg ${pkg}${fix_version:+ (fix: $fix_version)} @ ${path}\n"
+    sca_log "CVE baru: ${cve_id} pkg=${pkg} fix=${fix_version:-NONE} path=${path}"
+    return 0
+}
+
+sca_scan() {
+    [ "${SCA_WATCH:-on}" != "on" ] && return 0
+    sca_seen_dir
+    local sca_roots="${SCA_SCAN_ROOTS:-$HOME/fluxscout $HOME/sequenceverse $HOME/sequenceai $HOME/fluxscoutevm-bot $HOME/postdraft $HOME/hermes-monitor}"
+    local found=0
+    # --- 1. pip-audit: env Python global
+    if command -v pip-audit >/dev/null 2>&1; then
+        local pa_out
+        # PENTING: pip-audit exit=1 saat MENEMUAN vulns (bukan error) -
+        # jangan pakai `|| pa_out=""` di sini, output JSON valid tetap harus diparse.
+        pa_out=$(pip-audit --format json 2>/dev/null)
+        if [ -n "$pa_out" ]; then
+            printf '%s' "$pa_out" > /tmp/sca_pip.json 2>/dev/null
+            python3 - <<'PYEOF' > /tmp/sca_pip_findings.txt 2>/dev/null
+import json
+try:
+    data = json.load(open('/tmp/sca_pip.json'))
+except Exception:
+    raise SystemExit(0)
+out = []
+for dep in data.get('dependencies', []):
+    for vuln in dep.get('vulns', []):
+        fix = (vuln.get('fix_versions') or [''])[0]
+        out.append(f"{vuln.get('id','UNKNOWN')}|{dep.get('name','?')}=={dep.get('version','?')}|{fix}|global-python-env")
+print(chr(10).join(out))
+PYEOF
+            local pa_cve pa_pkg pa_fix
+            while IFS='|' read -r pa_cve pa_pkg pa_fix _; do
+                [ -z "$pa_cve" ] && continue
+                if sca_record_finding "$pa_cve" "$pa_pkg" "$pa_fix" "global-python-env"; then found=$((found+1)); fi
+            done < /tmp/sca_pip_findings.txt
+            rm -f /tmp/sca_pip.json /tmp/sca_pip_findings.txt
+        fi
+    fi
+    # --- 2. osv-scanner: lockfile per project root
+    if command -v osv-scanner >/dev/null 2>&1; then
+        local root osv_out osv_cve osv_pkg osv_fix osv_path
+        for root in $sca_roots; do
+            [ -d "$root" ] || continue
+            # osv-scanner juga exit=1 saat menemukan vulns - parse output tetap
+            osv_out=$(osv-scanner scan source "$root" --format json 2>/dev/null)
+            [ -z "$osv_out" ] && continue
+            printf '%s' "$osv_out" > /tmp/sca_osv.json 2>/dev/null
+            python3 - "$root" <<'PYEOF' > /tmp/sca_osv_findings.txt 2>/dev/null
+import json, sys
+root = sys.argv[1]
+try:
+    data = json.load(open('/tmp/sca_osv.json'))
+except Exception:
+    raise SystemExit(0)
+out = []
+for res in data.get('results', []):
+    src = res.get('source', {}).get('path', root)
+    for pkg in res.get('packages', []):
+        for vuln in pkg.get('vulnerabilities', []):
+            aliases = [v for v in vuln.get('aliases', []) if v.startswith('CVE')]
+            vid = aliases[0] if aliases else vuln.get('id', 'UNKNOWN')
+            fix = ''
+            for aff in vuln.get('affected', []):
+                for r in aff.get('ranges', []):
+                    for ev in r.get('events', []):
+                        if 'fixed' in ev: fix = ev['fixed']
+            out.append(f"{vid}|{pkg.get('package',{}).get('name','?')}@{pkg.get('package',{}).get('version','?')}|{fix}|{src}")
+print(chr(10).join(out))
+PYEOF
+            while IFS='|' read -r osv_cve osv_pkg osv_fix osv_path; do
+                [ -z "$osv_cve" ] && continue
+                if sca_record_finding "$osv_cve" "$osv_pkg" "$osv_fix" "$osv_path"; then found=$((found+1)); fi
+            done < /tmp/sca_osv_findings.txt
+        done
+        rm -f /tmp/sca_osv.json /tmp/sca_osv_findings.txt
+    fi
+    sca_log "sca scan selesai (${found} temuan baru)"
+}
+
 # HUNTER MAIN
 hunter_scan() {
     [ "$HUNTER_WATCH" != "on" ] && return 0
@@ -1187,6 +1516,10 @@ hunter_scan() {
     hunter_deface_scan
     hunter_corruption_scan
     hunter_process_scan
+    hunter_persist_scan
+    hunter_miner_file_scan
+    hunter_package_scan
+    sca_scan
     hunter_token_scan
     hunter_port_scan
     echo -e "$HUNTER_FINDINGS" > "$HUNTER_STATE/findings.txt" 2>/dev/null
@@ -1234,6 +1567,29 @@ healer_fix_corrupt() {
     PROBLEMS="${PROBLEMS}⚕️ HEALER: file korup di-quarantine: $target\n"
 }
 
+healer_fix_minerfile() {
+    # Quarantine binary/script miner yang di-plant (bukan kill proses). File
+    # kritikal (.bashrc/.profile/preload/systemd) = ALERT ONLY (bisa rootkit
+    # krusial, quarantine = lockout). Binary di-pindah ke quarantine.
+    [ "$HEALER_WATCH" != "on" ] && return 0
+    local target="$1" qdir="$STATE_DIR/quarantine" bn
+    [ -z "$target" ] && return 0
+    case "$target" in
+        *.bashrc|*.profile|ld.so.preload|*.service)
+            healer_log "miner-persist file kritikal: $target (alert only, manual)"
+            return 0 ;;
+    esac
+    [ -f "$target" ] || return 0
+    bn=$(basename "$target")
+    mkdir -p "$qdir" 2>/dev/null || return 0
+    if mv "$target" "$qdir/$(date +%s).$bn" 2>/dev/null; then
+        healer_log "miner file di-quarantine: $target"
+        PROBLEMS="${PROBLEMS}\\u2695\\ufe0f HEALER: miner file di-quarantine: $target\\n"
+    else
+        healer_log "gagal quarantine $target (chattr/perm)"
+    fi
+}
+
 healer_fix_process() {
     local pid_target="$1"
     pid_target="${pid_target%%:*}"
@@ -1267,6 +1623,8 @@ healer_apply() {
             deface)  healer_fix_deface "$target" ;;
             corrupt) healer_fix_corrupt "$target" ;;
             process) healer_fix_process "$target" ;;
+            minerfile) healer_fix_minerfile "$target" ;;
+            supplychain) healer_fix_minerfile "$target" ;;
             token)   healer_fix_token "$target" ;;
             port)    healer_fix_port "$target" ;;
         esac
@@ -1444,6 +1802,7 @@ auto_sync_backups
 life_loop
 cron_self_register
 cron_failure_watch
+feed_health_watch
 gateway_watch
     gateway_health_check
 github_repo_monitor
