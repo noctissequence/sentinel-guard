@@ -10,7 +10,7 @@
 LOG="/var/log/sentinel-guard.log"
 
 # Cek proses gateway secondary (python -m hermes_cli.main gateway run
-# dengan HERMES_HOME=${HERMES_HOME:-$HOME/.hermes}-secondary atau cwd hermes-secondary)
+# dengan HERMES_HOME=${HERMES_HOME:-$HOME/.hermes-secondary} atau cwd hermes-secondary)
 SECONDARY_ALIVE=""
 for pid in /proc/[0-9]*; do
     cmd=$(cat "$pid/cmdline" 2>/dev/null | tr '\0' ' ' | head -c 200)
@@ -29,9 +29,9 @@ done
 if [ -z "$SECONDARY_ALIVE" ]; then
     echo "$(date -u '+%Y-%m-%d %H:%M:%S UTC') restart-secondary: gateway secondary TIDAK jalan — starting..." >> "$LOG"
     # Bersihkan stale lock biar gateway bisa start
-    rm -f ${HERMES_HOME:-$HOME/.hermes}-secondary/gateway.lock ${HERMES_HOME:-$HOME/.hermes}-secondary/gateway.pid 2>/dev/null
+    rm -f ${HERMES_HOME:-$HOME/.hermes-secondary}/gateway.lock ${HERMES_HOME:-$HOME/.hermes-secondary}/gateway.pid 2>/dev/null
     # Start gateway secondary di background
-    setsid ${HERMES_HOME:-$HOME/.hermes}-secondary/start-secondary.sh > ${HERMES_HOME:-$HOME/.hermes}-secondary/logs/gateway.log 2>&1 &
+    setsid ${HERMES_HOME:-$HOME/.hermes-secondary}/start-secondary.sh > ${HERMES_HOME:-$HOME/.hermes-secondary}/logs/gateway.log 2>&1 &
     disown || true
     sleep 3
     # Verifikasi
