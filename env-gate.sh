@@ -27,6 +27,7 @@
 #   sentinel.sh env-gate-status
 # =====================================================================
 
+ENV_GATE_LABEL="${ENV_GATE_LABEL:-ENV-GATE}"   # label alert — custom per agent, mis. MYAPP-GATE
 ENV_GATE_STATE_DIR="${ENV_GATE_STATE_DIR:-/var/lib/sentinel-guard/env-gate}"
 ENV_GATE_APPROVAL_DIR="$ENV_GATE_STATE_DIR/approvals"
 ENV_GATE_ALERT_DIR="$ENV_GATE_STATE_DIR/alerts"
@@ -152,7 +153,7 @@ env_gate_poll_callbacks() {
             *)       label="Invalid"; err=1 ;;
         esac
         curl -s --max-time 8 "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/answerCallbackQuery?callback_query_id=${cq_id}&text=${label}" >/dev/null
-        send_alert "🛡️ ENV-GATE: ${label} — identity ${ident}"
+        send_alert "🛡️ ${ENV_GATE_LABEL}: ${label} — identity ${ident}"
     done < <(echo "$res" | grep -o '{"callback_query".*' )
 }
 
@@ -178,8 +179,8 @@ env_gate_scan() {
             env_gate_has_approval "$ident" && continue
             env_gate_deny_write "$f"
             cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | cut -c1-120)
-            log_line "ENV-GATE: akses $f oleh pid=$pid ident=$ident cmd=${cmd:-?} — BLOCKED"
-            env_gate_alert "$ident" "🔐 ENV-GATE: .env access BLOCKED (interposer)
+            log_line "${ENV_GATE_LABEL}: akses $f oleh pid=$pid ident=$ident cmd=${cmd:-?} — BLOCKED"
+            env_gate_alert "$ident" "🔐 ${ENV_GATE_LABEL}: .env access BLOCKED (interposer)
 
 ├ File: $f
 ├ Pid: $pid (user 0)
