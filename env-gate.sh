@@ -82,7 +82,7 @@ env_gate_reinstate() {
 # ---- CLI ------------------------------------------------------------
 env_gate_approve() {
     env_gate_init
-    local ident="$1" ttl="${2:-${ENV_GATE_TTL:-120}}"
+    local ident="$1" ttl="${2:-${ENV_GATE_TTL:-60}}"
     if ! printf '%s' "$ident" | grep -qE '^[0-9a-f]{16}$'; then
         echo "ident harus 16 hex (lihat alert)"; return 2
     fi
@@ -147,7 +147,7 @@ env_gate_poll_callbacks() {
             continue
         fi
         case "$mode" in
-            once)    env_gate_approve "$ident" "${ENV_GATE_TTL:-120}" >/dev/null; label="Allow Once" ;;
+            once)    env_gate_approve "$ident" "${ENV_GATE_TTL:-60}" >/dev/null; label="Allow Once" ;;
             session) env_gate_approve "$ident" "${ENV_GATE_SESSION_TTL:-3600}" >/dev/null; label="Allow Session" ;;
             reject)  env_gate_reject "$ident" >/dev/null; label="Rejected" ;;
             *)       label="Invalid"; err=1 ;;
@@ -189,7 +189,7 @@ env_gate_scan() {
 Approve: $(basename $0) env-gate-approve $ident
 Reject  (keep blocked): $(basename $0) env-gate-reject $ident
 
-Auto-deny: ${ENV_GATE_TTL:-120}s without approval"
+Auto-deny: ${ENV_GATE_TTL:-60}s without approval"
             # catat supaya tidak alert spam utk ident yg sama
             echo "$ident|$f|$(date +%s)" > "$ENV_GATE_ALERT_DIR/$ident.alert"
         done
