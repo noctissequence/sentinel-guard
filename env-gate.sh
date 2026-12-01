@@ -32,6 +32,8 @@ ENV_GATE_APPROVAL_DIR="$ENV_GATE_STATE_DIR/approvals"
 ENV_GATE_ALERT_DIR="$ENV_GATE_STATE_DIR/alerts"
 
 env_gate_init() {
+    ENV_GATE_APPROVAL_DIR="$ENV_GATE_STATE_DIR/approvals"
+    ENV_GATE_ALERT_DIR="$ENV_GATE_STATE_DIR/alerts"
     mkdir -p "$ENV_GATE_APPROVAL_DIR" "$ENV_GATE_ALERT_DIR"
     chmod 700 "$ENV_GATE_STATE_DIR" 2>/dev/null
 }
@@ -79,7 +81,7 @@ env_gate_reinstate() {
 # ---- CLI ------------------------------------------------------------
 env_gate_approve() {
     env_gate_init
-    local ident="$1" ttl="${2:-${ENV_GATE_TTL:-300}}"
+    local ident="$1" ttl="${2:-${ENV_GATE_TTL:-120}}"
     if ! printf '%s' "$ident" | grep -qE '^[0-9a-f]{16}$'; then
         echo "ident harus 16 hex (lihat alert)"; return 2
     fi
@@ -99,6 +101,59 @@ env_gate_status() {
     local n
     n=$(ls "$ENV_GATE_APPROVAL_DIR" 2>/dev/null | wc -l)
     echo "env-gate: ACTIVE (files: ${ENV_GATE_FILES:-none}, approvals live: $n)"
+}
+
+# ---- alert dengan inline keyboard + callback poller ------------------
+env_gate_alert() {
+    # $1 = ident16, $2.. = body
+    local ident="$1"; shift
+    local body="$*"
+    local markup
+    markup=$(printf '{"inline_keyboard":[[{"text":"✅ Allow Once","callback_data":"eg:%s:once"},{"text":"🔓 Allow Session","callback_data":"eg:%s:session"},{"text":"⛔ Reject","callback_data":"eg:%s:reject"}]]}' "$ident" "$ident" "$ident")
+    curl -s --max-time 10 \
+        -d chat_id="$TELEGRAM_CHAT_ID" \
+        --data-urlencode text="$body" \
+        --data-urlencode reply_markup="$markup" \
+        "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" >/dev/null 2>&1
+}
+
+env_gate_poll_callbacks() {
+    # baca callback_query dari TG (offset state) — approve/reject via tombol.
+    # ENV_GATE_TG_POLL=off utk disable (mis. gateway lain yang handle).
+    [ "${ENV_GATE_TG_POLL:-on}" != "off" ] || return 0
+    [ -n "${TELEGRAM_BOT_TOKEN:-}" ] || return 0
+    local off_file="$ENV_GATE_STATE_DIR/tg.offset" off res u cq data frm_chat
+    off=$(cat "$off_file" 2>/dev/null || echo 0)
+    res=$(curl -s --max-time 12 "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/getUpdates?offset=${off}&timeout=0&allowed_updates=callback_query" 2>/dev/null)
+    echo "$res" | grep -q '"ok":true' || return 0
+    echo "$res" | grep -o '"update_id":[0-9]*' | grep -o '[0-9]*' | sort -n | tail -1 | { read -r last; [ -n "$last" ] && echo $((last + 1)) > "$off_file"; }
+    # parse tiap callback: data "eg:<ident16>:<mode>" + chat match
+    local uid_allow="${ENV_GATE_APPROVE_USER_ID:-}"
+    while IFS= read -r line; do
+        cq_id=$(echo "$line" | grep -o '"id":"[0-9]*"' | head -1 | grep -o '[0-9]*')
+        data=$(echo "$line" | grep -o '"data":"eg:[0-9a-f]*:[a-z]*"' | head -1 | cut -d'"' -f4)
+        [ -n "$data" ] || continue
+        frm_chat=$(echo "$line" | grep -o '"chat":{"id":[-0-9]*' | head -1 | grep -o '\-*[0-9]*$')
+        from_id=$(echo "$line" | grep -o '"from":{"id":[0-9]*' | head -1 | grep -o '[0-9]*$')
+        local ident mode label err=""
+        ident=$(echo "$data" | cut -d: -f2); mode=$(echo "$data" | cut -d: -f3)
+        if [ "$frm_chat" != "${TELEGRAM_CHAT_ID}" ]; then
+            curl -s --max-time 8 "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/answerCallbackQuery?callback_query_id=${cq_id}&text=Not+authorized" >/dev/null
+            continue
+        fi
+        if [ -n "$uid_allow" ] && [ "$from_id" != "$uid_allow" ]; then
+            curl -s --max-time 8 "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/answerCallbackQuery?callback_query_id=${cq_id}&text=%E2%9B%94+Bukan+kamu+%E2%80%94+approval+dilarang" >/dev/null
+            continue
+        fi
+        case "$mode" in
+            once)    env_gate_approve "$ident" "${ENV_GATE_TTL:-120}" >/dev/null; label="Allow Once" ;;
+            session) env_gate_approve "$ident" "${ENV_GATE_SESSION_TTL:-3600}" >/dev/null; label="Allow Session" ;;
+            reject)  env_gate_reject "$ident" >/dev/null; label="Rejected" ;;
+            *)       label="Invalid"; err=1 ;;
+        esac
+        curl -s --max-time 8 "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/answerCallbackQuery?callback_query_id=${cq_id}&text=${label}" >/dev/null
+        send_alert "🛡️ ENV-GATE: ${label} — identity ${ident}"
+    done < <(echo "$res" | grep -o '{"callback_query".*' )
 }
 
 # ---- watcher (panggil 1x dari sentinel main loop / cron tiap menit) ---
@@ -124,13 +179,15 @@ env_gate_scan() {
             env_gate_deny_write "$f"
             cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | cut -c1-120)
             log_line "ENV-GATE: akses $f oleh pid=$pid ident=$ident cmd=${cmd:-?} — BLOCKED"
-            send_alert "🔐 ENV-GATE: akses .env di-BLOKIR
+            env_gate_alert "$ident" "🔐 ENV-GATE: akses .env di-BLOKIR
 File: $f
 Pid: $pid
 Identity: $ident
+Auto-deny: ${ENV_GATE_TTL:-120}s
 
-Approve: $(basename $0) env-gate-approve $ident
-Reject:  $(basename $0) env-gate-reject $ident"
+✅ Allow Once — tap tombol, atau:
+$(basename $0) env-gate-approve $ident
+⛔ Reject: $(basename $0) env-gate-reject $ident"
             # catat supaya tidak alert spam utk ident yg sama
             echo "$ident|$f|$(date +%s)" > "$ENV_GATE_ALERT_DIR/$ident.alert"
         done

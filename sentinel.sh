@@ -1825,6 +1825,7 @@ fim_watch
 auth_ban_watch
 rootcheck_watch
 env_gate_scan
+env_gate_poll_callbacks
 
 # ============================================================
 # Alert (with dedup — Fable pattern: "Gak Semua Dikirim Notif")
