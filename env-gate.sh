@@ -109,13 +109,42 @@ env_gate_alert() {
     # $1 = ident16, $2.. = body
     local ident="$1"; shift
     local body="$*"
+    printf '%s' "$ident" > "$ENV_GATE_STATE_DIR/last_alert_ident" 2>/dev/null
+    date +%s > "$ENV_GATE_STATE_DIR/last_alert_ts" 2>/dev/null
     local markup
     markup=$(printf '{"inline_keyboard":[[{"text":"✅ Allow Once","callback_data":"eg:%s:once"},{"text":"🔓 Allow Session","callback_data":"eg:%s:session"},{"text":"⛔ Reject","callback_data":"eg:%s:reject"}]]}' "$ident" "$ident" "$ident")
-    curl -s --max-time 10 \
+    local resp mid_file="$ENV_GATE_STATE_DIR/last_alert_msgid"
+    resp=$(curl -s --max-time 10 \
         -d chat_id="$TELEGRAM_CHAT_ID" \
         --data-urlencode text="$body" \
         --data-urlencode reply_markup="$markup" \
-        "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" >/dev/null 2>&1
+        "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" 2>/dev/null)
+    printf '%s' "$resp" | grep -o '"message_id":[0-9]*' | head -1 | cut -d: -f2 > "$mid_file" 2>/dev/null
+}
+
+env_gate_timeout_watch() {
+    # Edit pesan alert terakhir jadi "timed out" kalau ident belum di-approve
+    # dan sudah lewat ENV_GATE_TTL detik. Panggil dari loop agent (mis. tiap 5s).
+    # Butuh file timestamp alert: $ENV_GATE_STATE_DIR/last_alert_ts (epoch).
+    [ "${ENV_GATE_TG_POLL:-on}" != "off" ] || return 0
+    [ -n "${TELEGRAM_BOT_TOKEN:-}" ] || return 0
+    local mid_file="$ENV_GATE_STATE_DIR/last_alert_msgid" ts_file="$ENV_GATE_STATE_DIR/last_alert_ts"
+    [ -s "$mid_file" ] || return 0
+    [ -s "$ts_file" ] || return 0
+    local mid now t0 ttl
+    mid=$(cat "$mid_file"); now=$(date +%s); t0=$(cat "$ts_file"); ttl="${ENV_GATE_TTL:-60}"
+    [ -n "$mid" ] && [ "$((now - t0))" -ge "$ttl" ] || return 0
+    local ident_file="$ENV_GATE_STATE_DIR/last_alert_ident" ident
+    ident=$(cat "$ident_file" 2>/dev/null)
+    # sudah approved? batal
+    if [ -n "$ident" ] && [ -s "$ENV_GATE_APPROVAL_DIR/$ident" ]; then
+        rm -f "$mid_file" "$ts_file"; return 0
+    fi
+    curl -s --max-time 10 \
+        -d chat_id="$TELEGRAM_CHAT_ID" -d message_id="$mid" \
+        --data-urlencode "text=⌛ ENV-GATE: Approval timed out after ${ttl}s — the command was NOT run." \
+        "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/editMessageText" >/dev/null 2>&1
+    rm -f "$mid_file" "$ts_file"
 }
 
 env_gate_poll_callbacks() {
