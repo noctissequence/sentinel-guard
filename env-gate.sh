@@ -179,15 +179,16 @@ env_gate_scan() {
             env_gate_deny_write "$f"
             cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | cut -c1-120)
             log_line "ENV-GATE: akses $f oleh pid=$pid ident=$ident cmd=${cmd:-?} — BLOCKED"
-            env_gate_alert "$ident" "🔐 ENV-GATE: akses .env di-BLOKIR
-File: $f
-Pid: $pid
-Identity: $ident
-Auto-deny: ${ENV_GATE_TTL:-120}s
+            env_gate_alert "$ident" "🔐 ENV-GATE: .env access BLOCKED (interposer)
 
-✅ Allow Once — tap tombol, atau:
-$(basename $0) env-gate-approve $ident
-⛔ Reject: $(basename $0) env-gate-reject $ident"
+├ File: $f
+├ Pid: $pid (user 0)
+└ Identity: $ident
+
+Approve: $(basename $0) env-gate-approve $ident
+Reject  (keep blocked): $(basename $0) env-gate-reject $ident
+
+Auto-deny: ${ENV_GATE_TTL:-120}s without approval"
             # catat supaya tidak alert spam utk ident yg sama
             echo "$ident|$f|$(date +%s)" > "$ENV_GATE_ALERT_DIR/$ident.alert"
         done
