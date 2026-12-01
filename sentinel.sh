@@ -47,6 +47,19 @@ fi
 # shellcheck disable=SC1090
 . "$CONFIG"
 
+# --- ENV-GATE (generic, public edition) — source + CLI dispatch ---
+# Detail modul: lihat env-gate.sh (di repo yang sama)
+ENV_GATE_LIB="${SENTINEL_HOME:-${HOME:-.}/sentinel-guard}/env-gate.sh"
+[ -f "$ENV_GATE_LIB" ] && . "$ENV_GATE_LIB"
+if [ -n "${1:-}" ]; then
+    case "$1" in
+        env-gate-approve) env_gate_approve "${2:-}" "${3:-}" ; sg_exit $? ;;
+        env-gate-reject)  env_gate_reject  "${2:-}" ; sg_exit $? ;;
+        env-gate-status)  env_gate_status  ; sg_exit $? ;;
+    esac
+fi
+
+
 # --- locking ---
 LOCK_FILE="${SENTINEL_LOCK_FILE:-/tmp/sentinel-guard.lock}"
 # Anti-symlink: cegah /tmp race pada lock file
@@ -1811,6 +1824,7 @@ healer_apply
 fim_watch
 auth_ban_watch
 rootcheck_watch
+env_gate_scan
 
 # ============================================================
 # Alert (with dedup — Fable pattern: "Gak Semua Dikirim Notif")
